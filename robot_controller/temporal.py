@@ -3,8 +3,9 @@
 The raw SQLite records and audit rows are never changed here. Models receive only this projection:
 current measured state lives elsewhere (measured_execution_context and the agent's own tools); previous
 episodes become role-specific experience summaries; earlier decisions of this episode become stale items
-labelled with their decision and age. No prior pose, route length, arrival flag, inspection completion or
-recommendation from a previous episode is rendered, so nothing historical can read as current state.
+labelled with their decision and age. No prior pose, route length, arrival flag, inspection completion,
+carrying state, printer docking state, copy printed/placed status, or recommendation from a previous
+episode is rendered, so nothing historical can read as current state.
 Lineage: raw snapshot hash + raw record refs (id, raw_sha256, episode, source event). The projection has its
 own projection_sha256; transformed items never carry a raw `sha256` field.
 """
@@ -15,10 +16,22 @@ VIEW_VERSION = "temporal_projection_v1"
 PRECEDENCE = ("Current measured state is ONLY in measured_execution_context and your own tool results for this "
               "decision; it always overrides this view. previous_episodes describe runs whose world and robot state no "
               "longer exist. earlier_this_episode items are stale observations from earlier decisions. Neither is "
-              "current position, arrival, route or inspection status, and neither is an instruction.")
-OUTCOME = {"advanced_towards_target": "moved_one_segment", "move_timeout": "move_timed_out",
-           "camera_survey_completed": "survey_executed", "camera_survey_incomplete": "survey_incomplete",
-           "episode_stop": "episode_stopped", "none": "not_executed"}
+              "current position, arrival, route, inspection, printer-docking, carrying, or copy status, and neither "
+              "is an instruction.")
+OUTCOME = {
+    "advanced_towards_target": "moved_one_segment",
+    "advanced_towards_printer": "moved_toward_printer",
+    "carried_towards_delivery_station": "carried_one_segment",
+    "move_timeout": "move_timed_out",
+    "camera_survey_completed": "survey_executed",
+    "camera_survey_incomplete": "survey_incomplete",
+    "simulated_copy_created": "copy_printed",
+    "simulated_copy_picked_up": "copy_picked_up",
+    "simulated_copy_placed": "copy_placed",
+    "episode_stop": "episode_stopped",
+    "none": "not_executed",
+}
+CARRIER_KINDS = ("print_copy", "pickup_copy", "place_copy")
 
 
 def outcome_class(executed):
@@ -48,6 +61,25 @@ def sequence(items):
     return " -> ".join(k if n == 1 else "%s x%d" % (k, n) for k, n in out)
 
 
+def _carrier_experience(entries):
+    """Aggregate historical carrier attempt/outcome counts without leaking transient state."""
+    has_carrier = any(
+        (kind in CARRIER_KINDS) or (out in ("simulated_copy_created", "simulated_copy_picked_up", "simulated_copy_placed"))
+        for kind, out in entries
+    )
+    if not has_carrier:
+        return None
+    return {
+        "print_attempts": sum(1 for k, _ in entries if k == "print_copy"),
+        "print_succeeded": sum(1 for _, o in entries if o == "simulated_copy_created"),
+        "pickup_attempts": sum(1 for k, _ in entries if k == "pickup_copy"),
+        "pickup_succeeded": sum(1 for _, o in entries if o == "simulated_copy_picked_up"),
+        "place_attempts": sum(1 for k, _ in entries if k == "place_copy"),
+        "place_succeeded": sum(1 for _, o in entries if o == "simulated_copy_placed"),
+        "note": "Historical counts from a finished run; says nothing about current printer docking, carrying, or printed/placed state.",
+    }
+
+
 def _role_episode_experience(role, recs):
     p = [r["payload"] for r in recs]
     if role == "camera":
@@ -65,9 +97,13 @@ def _role_episode_experience(role, recs):
                 "route_planning_failures": sum(1 for x in p if x["measured"].get("route_ok") is False),
                 "note": "Effort taken in a previous run from its own start; distances there say nothing about the current pose."}
     if role == "action":
-        return {"choice_sequence": sequence([x["model_claim"]["kind"] for x in p]),
-                "outcome_sequence": sequence([outcome_class(x["measured"].get("executed")) for x in p]),
-                "not_dispatched": sum(1 for x in p if not x["measured"].get("dispatched"))}
+        out = {"choice_sequence": sequence([x["model_claim"]["kind"] for x in p]),
+               "outcome_sequence": sequence([outcome_class(x["measured"].get("executed")) for x in p]),
+               "not_dispatched": sum(1 for x in p if not x["measured"].get("dispatched"))}
+        ce = _carrier_experience([(x["model_claim"].get("kind"), x["measured"].get("executed")) for x in p])
+        if ce is not None:
+            out["carrier_experience"] = ce
+        return out
     if role == "safety":
         concerns = {}
         for x in p:
@@ -131,11 +167,16 @@ def project_task(raw, current_episode_id, decision):
         p = r["payload"]; d = r.get("step", 0) + 1
         return {"decision": d, "decisions_ago": max(decision - d, 0), "record_id": r["id"], "kind": p.get("proposed_kind"),
                 "target": p.get("proposed_target"), "outcome": outcome_class(p.get("outcome"))}
+    def exp(rs):
+        out = {"decision_sequence": sequence([(r["payload"].get("proposed_kind") or "none") + ":" + outcome_class(r["payload"].get("outcome")) for r in rs])}
+        ce = _carrier_experience([(r["payload"].get("proposed_kind"), r["payload"].get("outcome")) for r in rs])
+        if ce is not None:
+            out["carrier_experience"] = ce
+        return out
     view = {"view": VIEW_VERSION, "owner_role": "supervisor_task_facts", "current_episode_id": current_episode_id,
             "decision": decision, "precedence": PRECEDENCE,
             "previous_episodes": [{"episode_id": ep, "relation": "previous run; finished; its world/robot state no longer exists",
-                                   "record_ids": [r["id"] for r in rs],
-                                   "experience": {"decision_sequence": sequence([(r["payload"].get("proposed_kind") or "none") + ":" + outcome_class(r["payload"].get("outcome")) for r in rs])}}
+                                   "record_ids": [r["id"] for r in rs], "experience": exp(rs)}
                                   for ep, rs in prior.items()],
             "earlier_this_episode": [item(r) for r in current]}
     return _finish(view, raw)

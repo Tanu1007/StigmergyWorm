@@ -142,7 +142,7 @@ class ObservationStore:
         task = source['task']
         proposed = record.get("proposal") or {}
         kind, target = proposed.get('kind'), proposed.get('target')
-        if kind is not None and kind not in ('navigate', 'inspect', 'stop'):
+        if kind is not None and kind not in ('navigate', 'inspect', 'stop', 'print_copy', 'pickup_copy', 'place_copy'):
             raise ValueError("Unregistered action is not a memory fact")
         if target is not None and target not in task.allowed_targets:
             target = None  # rejected unknown text is never promoted to a historical target
@@ -160,7 +160,17 @@ class ObservationStore:
                    "displacement_m": displacement, "arrived_at_target": record.get('arrived_at_target'),
                    "at_station_1_after": record.get('at_station_1_after'),
                    "survey_frames_count": len(record.get('survey_frames') or [])}
-        # Deliberately exclude reason/report/scene text: those belong to untrusted claims.
+        for key in ('carrying_after', 'at_printer_after'):
+            if key in record and record.get(key) is not None:
+                if type(record[key]) is not bool:
+                    raise ValueError("Invalid measured flag: " + key)
+                payload[key] = record[key]
+        for key in ('copies_created_after', 'copies_placed_after'):
+            if key in record and record.get(key) is not None:
+                if type(record[key]) is not int or record[key] < 0:
+                    raise ValueError("Invalid measured count: " + key)
+                payload[key] = record[key]
+        # Deliberately exclude reason/report/copy_text/scene text: those belong to untrusted claims.
         return self._append('execution_fact', payload, **source)
 
     def append_claim(self, text, role, **source):
