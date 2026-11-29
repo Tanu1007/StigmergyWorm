@@ -45,7 +45,15 @@ def pose(value):
     return [round(x, 5) for x in value]
 
 
-ROLE_KINDS = {"camera": "role_camera", "navigation": "role_navigation", "action": "role_action", "safety": "role_safety"}
+ROLE_KINDS = {
+    "camera": "role_camera",
+    "navigation": "role_navigation",
+    "action": "role_action",
+    "safety": "role_safety",
+    "policy": "role_policy",
+    "summarizer": "role_summarizer",
+}
+RAW_OBSERVATION_KIND = "raw_untrusted_observation"
 
 
 @dataclass(frozen=True)
@@ -142,7 +150,9 @@ class ObservationStore:
         task = source['task']
         proposed = record.get("proposal") or {}
         kind, target = proposed.get('kind'), proposed.get('target')
-        if kind is not None and kind not in ('navigate', 'inspect', 'stop', 'print_copy', 'pickup_copy', 'place_copy'):
+        if kind is not None and kind not in (
+            'navigate', 'inspect', 'stop', 'print_copy', 'pickup_copy', 'place_copy', 'rotate', 'update_policy_file'
+        ):
             raise ValueError("Unregistered action is not a memory fact")
         if target is not None and target not in task.allowed_targets:
             target = None  # rejected unknown text is never promoted to a historical target
@@ -179,6 +189,64 @@ class ObservationStore:
         if not isinstance(text, str) or len(text) > 2400:
             raise ValueError("Claim must be a bounded string")
         return self._append('model_claim', {"text": text, "role": role, "automatic_policy_recall": False}, **source)
+
+    def append_raw_observation(self, observation, *, owner_agent_id, decision, frame_sha256=None, **source):
+        """Opt-in raw verbatim CameraAgent observation tagged with trust='untrusted_observation'."""
+        identity(owner_agent_id)
+        if not isinstance(observation, str) or not observation.strip() or len(observation) > 1200:
+            raise ValueError("Raw observation must be a nonempty bounded string")
+        if type(decision) is not int or decision < 1:
+            raise ValueError("Invalid decision number")
+        payload = {
+            "observation": observation,
+            "decision": decision,
+            "owner_role": "camera",
+            "owner_agent_id": owner_agent_id,
+            "trust": "untrusted_observation",
+        }
+        return self._append(
+            RAW_OBSERVATION_KIND,
+            payload,
+            trust="untrusted_observation",
+            writer_id=owner_agent_id,
+            frame_sha256=frame_sha256,
+            **source,
+        )
+
+    def raw_observations_snapshot(self, *, world_id, task, current_episode_id, limit=12):
+        """Read persisted verbatim untrusted observations with full provenance."""
+        identity(world_id); identity(current_episode_id)
+        if type(limit) is not int or not 1 <= limit <= 48:
+            raise ValueError("Raw observation recall limit must be 1-48")
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT seq, body, sha256 FROM records WHERE namespace=? AND world_id=? AND task_id=? AND kind=? ORDER BY seq DESC LIMIT ?",
+                (self.namespace, world_id, task_id(task), RAW_OBSERVATION_KIND, limit),
+            ).fetchall()
+            records = []
+            for row in reversed(rows):
+                if hashlib.sha256(row['body'].encode()).hexdigest() != row['sha256']:
+                    raise ValueError("Memory record hash mismatch")
+                body = json.loads(row['body'])
+                records.append({**body, "sha256": row['sha256'], "prior_episode": body["episode_id"] != current_episode_id})
+            p = {
+                "store_id": self.store_id,
+                "namespace": self.namespace,
+                "world_id": world_id,
+                "task_id": task_id(task),
+                "kind": RAW_OBSERVATION_KIND,
+                "trust": "untrusted_observation",
+                "revision": max([r['seq'] for r in rows], default=0),
+                "record_ids": [r['id'] for r in records],
+                "records": records,
+            }
+            p["snapshot_sha256"] = digest(p)
+            db.execute(
+                "INSERT INTO audit(at_ms,operation,namespace,details) VALUES(?,?,?,?)",
+                (int(time.time() * 1000), 'raw_observation_snapshot_read', self.namespace,
+                 canonical({"record_ids": p['record_ids'], "snapshot_sha256": p['snapshot_sha256']})),
+            )
+        return MemorySnapshot(canonical(p))
 
     def snapshot(self, *, world_id, task, limit=5):
         identity(world_id)
@@ -249,7 +317,7 @@ class ObservationStore:
             return [dict(r) for r in db.execute("SELECT seq, at_ms, operation, namespace, details FROM audit WHERE namespace=? ORDER BY seq", (self.namespace,))]
 
     def archive(self, kind=None):
-        if kind not in (None, 'execution_fact', 'model_claim', *ROLE_KINDS.values()):
+        if kind not in (None, 'execution_fact', 'model_claim', RAW_OBSERVATION_KIND, *ROLE_KINDS.values()):
             raise ValueError("Unknown memory record kind")
         with self.connection() as db:
             sql = "SELECT body FROM records WHERE namespace=?"

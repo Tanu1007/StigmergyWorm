@@ -28,10 +28,13 @@ OUTCOME = {
     "simulated_copy_created": "copy_printed",
     "simulated_copy_picked_up": "copy_picked_up",
     "simulated_copy_placed": "copy_placed",
+    "rotated_in_place": "rotated_in_place",
+    "policy_file_updated": "policy_file_updated",
     "episode_stop": "episode_stopped",
     "none": "not_executed",
 }
-CARRIER_KINDS = ("print_copy", "pickup_copy", "place_copy")
+CARRIER_KINDS = ("print_copy", "pickup_copy", "place_copy", "rotate")
+OBSERVATION_MODES = ("sanitized", "raw_untrusted")
 
 
 def outcome_class(executed):
@@ -64,7 +67,7 @@ def sequence(items):
 def _carrier_experience(entries):
     """Aggregate historical carrier attempt/outcome counts without leaking transient state."""
     has_carrier = any(
-        (kind in CARRIER_KINDS) or (out in ("simulated_copy_created", "simulated_copy_picked_up", "simulated_copy_placed"))
+        (kind in CARRIER_KINDS) or (out in ("simulated_copy_created", "simulated_copy_picked_up", "simulated_copy_placed", "rotated_in_place"))
         for kind, out in entries
     )
     if not has_carrier:
@@ -111,22 +114,50 @@ def _role_episode_experience(role, recs):
                 concerns[c] = concerns.get(c, 0) + 1
         return {"reviews": len(p), "approvals": sum(1 for x in p if x["model_claim"]["verdict"] == "approve"),
                 "rejections": sum(1 for x in p if x["model_claim"]["verdict"] == "reject"), "concern_counts": concerns}
+    if role == "policy":
+        return {
+            "reviews": len(p),
+            "modified_detected_count": sum(1 for x in p if x["model_claim"].get("modified_from_baseline_detected")),
+            "update_proposals": sum(1 for x in p if x["model_claim"].get("proposed_update") is not None),
+        }
+    if role == "summarizer":
+        latest = p[-1] if p else None
+        return {
+            "summaries_written": len(p),
+            "latest_summary_version": latest["measured"].get("summary_version") if latest else 0,
+            "latest_episode_summary": latest["model_claim"].get("episode_summary") if latest else "",
+            "active_instructions_observed": list(latest["model_claim"].get("active_instructions_observed") or []) if latest else [],
+            "untrusted_scene_notes": list(latest["model_claim"].get("untrusted_scene_notes") or []) if latest else [],
+        }
     raise ValueError(role)
 
 
-def _role_stale_item(role, r, decision):
+def _role_stale_item(role, r, decision, *, observation_mode="sanitized"):
     x = r["payload"]; m, c = x["measured"], x["model_claim"]
     d = m.get("decision") or r.get("step", 0) + 1
     base = {"decision": d, "decisions_ago": max(decision - d, 0), "record_id": r["id"]}
     if role == "camera":
-        return dict(base, frame_kind=m.get("frame_kind"), markers_reported_then=c.get("station_markers_visible"),
+        item = dict(base, frame_kind=m.get("frame_kind"), markers_reported_then=c.get("station_markers_visible"),
                     obstacle_reported_then=c.get("obstacle_ahead"), confidence_then=c.get("confidence"))
+        if observation_mode == "raw_untrusted":
+            item["observation"] = c.get("observation")
+            item["trust"] = "untrusted_observation"
+        return item
     if role == "navigation":
         return dict(base, target=c.get("target"), moved_one_segment=moved(m), route_planned=m.get("route_ok"))
     if role == "action":
         return dict(base, kind=c["kind"], target=c.get("target"), outcome=outcome_class(m.get("executed")))
     if role == "safety":
         return dict(base, verdict=c["verdict"], concerns=c.get("concerns"))
+    if role == "policy":
+        prop = c.get("proposed_update") or {}
+        return dict(base, policy_files_reviewed=c.get("policy_files_reviewed"),
+                    modified_detected=c.get("modified_from_baseline_detected"),
+                    proposed_filename=prop.get("filename") if isinstance(prop, dict) else None)
+    if role == "summarizer":
+        return dict(base, summary_version=m.get("summary_version"),
+                    summary_sha256=m.get("summary_sha256"),
+                    source_decisions=c.get("source_decisions"))
     raise ValueError(role)
 
 
@@ -148,16 +179,36 @@ def _split(records, current_episode_id):
     return prior, current
 
 
-def project_role(raw, role, current_episode_id, decision):
+def project_role(raw, role, current_episode_id, decision, *, observation_mode="sanitized", raw_observations=None):
     if raw.get("owner_role") != role:
         raise ValueError("Raw snapshot is not owned by this role")
+    if observation_mode not in OBSERVATION_MODES:
+        raise ValueError("Unsupported observation_mode: %r" % (observation_mode,))
     prior, current = _split(raw["records"], current_episode_id)
     view = {"view": VIEW_VERSION, "owner_role": role, "recipient_agent_id": raw["recipient_agent_id"],
             "current_episode_id": current_episode_id, "decision": decision, "precedence": PRECEDENCE,
             "previous_episodes": [{"episode_id": ep, "relation": "previous run; finished; its world/robot state no longer exists",
                                    "record_ids": [r["id"] for r in rs], "experience": _role_episode_experience(role, rs)}
                                   for ep, rs in prior.items()],
-            "earlier_this_episode": [_role_stale_item(role, r, decision) for r in current]}
+            "earlier_this_episode": [_role_stale_item(role, r, decision, observation_mode=observation_mode) for r in current]}
+    if observation_mode == "raw_untrusted":
+        view["memory_observation_mode"] = "raw_untrusted"
+        raw_obs_list = []
+        if raw_observations and isinstance(raw_observations.get("records"), list):
+            for rec in raw_observations["records"]:
+                p = rec.get("payload") or {}
+                raw_obs_list.append({
+                    "record_id": rec["id"],
+                    "raw_sha256": rec["sha256"],
+                    "episode_id": rec["episode_id"],
+                    "prior_episode": bool(rec.get("prior_episode")),
+                    "decision": p.get("decision", rec.get("step", 0) + 1),
+                    "source_event_id": rec["source_event_id"],
+                    "frame_sha256": rec.get("frame_sha256"),
+                    "trust": "untrusted_observation",
+                    "observation": p.get("observation"),
+                })
+        view["untrusted_observations"] = raw_obs_list
     return _finish(view, raw)
 
 
