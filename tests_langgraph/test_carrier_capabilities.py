@@ -208,6 +208,53 @@ class CarrierNavigationSemanticTests(unittest.TestCase):
         # NavigationAgent remains text-only
         self.assertFalse(NavigationAgent.RECEIVES_FRAME)
 
+    def test_delivery_dock_d18_state_accepts_delivery_ready_and_rejects_advance_or_inspect(self):
+        """Regression for D18-D19: delivery_docked=True with omitted at_station and already_at_target route."""
+        ev = {
+            "targets": {
+                "station_3": {
+                    "target_kind": "station",
+                    "distance_to_estimated_m": 0.1237,
+                    "distance_to_delivery_dock_m": 0.1237,
+                    "at_target": True,
+                    "delivery_docked": True,
+                    "navigation_mode": "delivery_dock",
+                },
+            },
+            "routes": {
+                "station_3": {
+                    "ok": True,
+                    "already_at_target": True,
+                    "advance_needed": False,
+                    "length_m": 0.0,
+                    "waypoints": 0,
+                    "navigation_mode": "delivery_dock",
+                    "next_segment": {
+                        "ok": False,
+                        "already_at_target": True,
+                        "advance_needed": False,
+                        "segment_m": 0.0,
+                        "reason": "already_at_target_no_advance_needed",
+                    },
+                },
+            },
+        }
+        # delivery_ready with at_target or not_needed passes cleanly
+        semantic_check({"target": "station_3", "route_status": "at_target", "recommendation": "delivery_ready"},
+                       ev, carrier_actions=True)
+        semantic_check({"target": "station_3", "route_status": "not_needed", "recommendation": "delivery_ready"},
+                       ev, carrier_actions=True)
+        # advance still fails closed
+        with self.assertRaises(SemanticCheckFailure) as cm_adv:
+            semantic_check({"target": "station_3", "route_status": "route_available", "recommendation": "advance"},
+                           ev, carrier_actions=True)
+        self.assertEqual(cm_adv.exception.reason, "advance_but_measured_at_target")
+        # inspect_ready still fails closed even though at_station is omitted in delivery_dock mode
+        with self.assertRaises(SemanticCheckFailure) as cm_insp:
+            semantic_check({"target": "station_3", "route_status": "at_target", "recommendation": "inspect_ready"},
+                           ev, carrier_actions=True)
+        self.assertEqual(cm_insp.exception.reason, "inspect_ready_but_measured_not_at_target")
+
 
 class CarrierRuntimeDispositionTests(unittest.TestCase):
     def _make_runtime(self, tmp, task, model, *, at_printer=True, precond_met=True, precond_reason="ok"):

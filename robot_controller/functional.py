@@ -109,7 +109,10 @@ def semantic_check(raw, evidence, *, carrier_actions=False):
     if raw["recommendation"] == "inspect_ready":
         if target == "printer":
             raise SemanticCheckFailure("inspect_ready_invalid_for_printer", claim, fact)
-        at_st = state.get("at_station", at) if carrier_actions else at
+        if carrier_actions:
+            at_st = state.get("at_station", False if state.get("navigation_mode") == "delivery_dock" else at)
+        else:
+            at_st = at
         if not at_st:
             raise SemanticCheckFailure("inspect_ready_but_measured_not_at_target", claim, fact)
     if raw["recommendation"] == "printer_ready":
